@@ -64,14 +64,14 @@ def create_clips(req: ClipRequest):
     raw_path = TMP_DIR / f"{job_id}.mp4"
 
     ydl_opts = {
-        "format": "best[height<=720]/best",
+        "format": "bestvideo+bestaudio/best",
         "outtmpl": str(raw_path),
         "merge_output_format": "mp4",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
         "extractor_args": {
-            "youtube": {"player_client": ["default", "web_safari", "tv"]}
+            "youtube": {"player_client": ["android", "ios", "web"]}
         },
     }
 
