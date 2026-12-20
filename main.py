@@ -3,7 +3,7 @@ import shutil
 import subprocess
 import uuid
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 import yt_dlp
 from fastapi import FastAPI, HTTPException
@@ -29,7 +29,6 @@ TMP_DIR.mkdir(exist_ok=True)
 
 app.mount("/clips", StaticFiles(directory=str(OUTPUT_DIR)), name="clips")
 
-# Load Whisper lazily to save RAM on Render free tier
 _whisper_model = None
 
 def get_whisper():
@@ -38,22 +37,18 @@ def get_whisper():
         _whisper_model = WhisperModel("tiny", device="cpu", compute_type="int8")
     return _whisper_model
 
-
 class ClipRequest(BaseModel):
     url: str
     clip_duration: int = 30
     max_clips: int = 3
 
-
-def get_cookie_file() -> str | None:
-    """Copy read-only Render secret cookies to /tmp so yt-dlp can update them if needed."""
+def get_cookie_file() -> Optional[str]:
     for src in ("/etc/secrets/cookies.txt", "cookies.txt"):
         if os.path.exists(src) and os.path.getsize(src) > 0:
-            writable_copy = "/tmp/yt_cookies.txt"
-            shutil.copyfile(src, writable_copy)
-            return writable_copy
+            dst = "/tmp/yt_cookies.txt"
+            shutil.copyfile(src, dst)
+            return dst
     return None
-
 
 @app.get("/")
 def health():
@@ -62,7 +57,6 @@ def health():
         "service": "ClipForge AI Backend",
         "cookies_loaded": bool(get_cookie_file()),
     }
-
 
 @app.post("/api/clip")
 def create_clips(req: ClipRequest):
@@ -82,7 +76,6 @@ def create_clips(req: ClipRequest):
     if cookie_file:
         ydl_opts["cookiefile"] = cookie_file
 
-    # 1. Download video
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(req.url, download=True)
@@ -94,16 +87,14 @@ def create_clips(req: ClipRequest):
     if not raw_path.exists():
         raise HTTPException(status_code=500, detail="Video downloaded but file not found.")
 
-    # 2. Build clips
     clip_len = max(5, min(req.clip_duration, 60))
     max_clips = max(1, min(req.max_clips, 5))
-    results: List[dict] = []
-
     if duration <= 0:
         duration = clip_len
 
     num_clips = min(max_clips, max(1, int(duration // clip_len) or 1))
     model = get_whisper()
+    results: List[dict] = []
 
     try:
         for i in range(num_clips):
@@ -115,7 +106,6 @@ def create_clips(req: ClipRequest):
             clip_id = f"{job_id}_{i+1}"
             out_path = OUTPUT_DIR / f"{clip_id}.mp4"
 
-            # Crop to 9:16 vertical MP4 with FFmpeg
             cmd = [
                 "ffmpeg", "-y",
                 "-ss", str(start),
@@ -130,16 +120,12 @@ def create_clips(req: ClipRequest):
             if proc.returncode != 0 or not out_path.exists():
                 raise HTTPException(status_code=500, detail=f"FFmpeg failed: {proc.stderr[-300:]}")
 
-            # Transcribe word-level timestamps
             segments, _ = model.transcribe(str(out_path), word_timestamps=True)
-            words = []
-            for seg in segments:
-                for w in (seg.words or []):
-                    words.append({
-                        "word": w.word.strip(),
-                        "start": round(w.start, 2),
-                        "end": round(w.end, 2),
-                    })
+            words = [
+                {"word": w.word.strip(), "start": round(w.start, 2), "end": round(w.end, 2)}
+                for seg in segments
+                for w in (seg.words or [])
+            ]
 
             results.append({
                 "id": clip_id,
@@ -154,4 +140,3 @@ def create_clips(req: ClipRequest):
             raw_path.unlink(missing_ok=True)
 
     return results
-deo/mp4")
