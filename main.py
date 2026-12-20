@@ -1,18 +1,18 @@
 import os
+import shutil
 import subprocess
-import tempfile
 import uuid
 from pathlib import Path
 from typing import List
 
+import yt_dlp
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from fastapi.staticfiles import StaticFiles
 from faster_whisper import WhisperModel
-import yt_dlp
+from pydantic import BaseModel
 
-app = FastAPI(title="ClipForge AI Backend")
+app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
@@ -22,11 +22,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-OUTPUT_DIR = Path(tempfile.gettempdir()) / "clipforge_clips"
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUT_DIR = Path("clips")
+TMP_DIR = Path("tmp")
+OUTPUT_DIR.mkdir(exist_ok=True)
+TMP_DIR.mkdir(exist_ok=True)
 
-# Load tiny model so it fits comfortably on free-tier RAM (512 MB)
-whisper_model = WhisperModel("tiny", device="cpu", compute_type="int8")
+app.mount("/clips", StaticFiles(directory=str(OUTPUT_DIR)), name="clips")
+
+# Load Whisper lazily to save RAM on Render free tier
+_whisper_model = None
+
+def get_whisper():
+    global _whisper_model
+    if _whisper_model is None:
+        _whisper_model = WhisperModel("tiny", device="cpu", compute_type="int8")
+    return _whisper_model
 
 
 class ClipRequest(BaseModel):
@@ -35,116 +45,113 @@ class ClipRequest(BaseModel):
     max_clips: int = 3
 
 
-class WordStamp(BaseModel):
-    word: str
-    start: float
-    end: float
-
-
-class ClipResult(BaseModel):
-    id: str
-    title: str
-    start: float
-    end: float
-    video_url: str
-    words: List[WordStamp]
-
-
-def download_video(url: str, dest: Path) -> dict:
-    ydl_opts = {
-        "format": "mp4[height<=720]/best[height<=720]/best",
-        "outtmpl": str(dest / "source.%(ext)s"),
-        "quiet": True,
-        "no_warnings": True,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        filename = ydl.prepare_filename(info)
-        return {"path": filename, "title": info.get("title", "Clip"), "duration": info.get("duration", 0)}
-
-
-def cut_and_crop_vertical(input_path: str, start: float, end: float, out_path: Path):
-    duration = max(1.0, end - start)
-    cmd = [
-        "ffmpeg", "-y",
-        "-ss", str(start),
-        "-i", input_path,
-        "-t", str(duration),
-        "-vf", "crop=ih*9/16:ih:(iw-ih*9/16)/2:0,scale=720:1280",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
-        "-c:a", "aac", "-b:a", "128k",
-        str(out_path),
-    ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def get_cookie_file() -> str | None:
+    """Copy read-only Render secret cookies to /tmp so yt-dlp can update them if needed."""
+    for src in ("/etc/secrets/cookies.txt", "cookies.txt"):
+        if os.path.exists(src) and os.path.getsize(src) > 0:
+            writable_copy = "/tmp/yt_cookies.txt"
+            shutil.copyfile(src, writable_copy)
+            return writable_copy
+    return None
 
 
 @app.get("/")
 def health():
-    return {"status": "ok", "service": "ClipForge AI Backend"}
+    return {
+        "status": "ok",
+        "service": "ClipForge AI Backend",
+        "cookies_loaded": bool(get_cookie_file()),
+    }
 
 
-@app.post("/api/clip", response_model=List[ClipResult])
+@app.post("/api/clip")
 def create_clips(req: ClipRequest):
-    job_dir = OUTPUT_DIR / uuid.uuid4().hex
-    job_dir.mkdir(parents=True, exist_ok=True)
+    job_id = uuid.uuid4().hex[:8]
+    raw_path = TMP_DIR / f"{job_id}.mp4"
 
+    ydl_opts = {
+        "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
+        "outtmpl": str(raw_path),
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+    }
+
+    cookie_file = get_cookie_file()
+    if cookie_file:
+        ydl_opts["cookiefile"] = cookie_file
+
+    # 1. Download video
     try:
-        meta = download_video(req.url, job_dir)
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(req.url, download=True)
+            title = info.get("title", "Clip")
+            duration = float(info.get("duration") or 0)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to download URL: {e}")
 
-    video_path = meta["path"]
-    segments, _ = whisper_model.transcribe(video_path, word_timestamps=True)
-    seg_list = list(segments)
+    if not raw_path.exists():
+        raise HTTPException(status_code=500, detail="Video downloaded but file not found.")
 
-    # Pick high-density speaking windows as hooks
-    results: List[ClipResult] = []
-    used_starts = []
-    for seg in seg_list:
-        if len(results) >= req.max_clips:
-            break
-        if any(abs(seg.start - s) < req.clip_duration for s in used_starts):
-            continue
-        start = max(0.0, seg.start)
-        end = min(float(meta["duration"] or start + req.clip_duration), start + req.clip_duration)
-        if end - start < 5:
-            continue
+    # 2. Build clips
+    clip_len = max(5, min(req.clip_duration, 60))
+    max_clips = max(1, min(req.max_clips, 5))
+    results: List[dict] = []
 
-        clip_id = uuid.uuid4().hex[:8]
-        out_file = OUTPUT_DIR / f"{clip_id}.mp4"
-        try:
-            cut_and_crop_vertical(video_path, start, end, out_file)
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"FFmpeg error: {e}")
+    if duration <= 0:
+        duration = clip_len
 
-        words: List[WordStamp] = []
-        for s in seg_list:
-            if s.end < start or s.start > end:
+    num_clips = min(max_clips, max(1, int(duration // clip_len) or 1))
+    model = get_whisper()
+
+    try:
+        for i in range(num_clips):
+            start = i * clip_len
+            end = min(start + clip_len, duration)
+            if end - start < 2:
                 continue
-            for w in (s.words or []):
-                if w.start >= start and w.end <= end:
-                    words.append(WordStamp(
-                        word=w.word.strip(),
-                        start=round(w.start - start, 2),
-                        end=round(w.end - start, 2),
-                    ))
 
-        used_starts.append(start)
-        results.append(ClipResult(
-            id=clip_id,
-            title=f"{meta['title'][:36]} #{len(results)+1}",
-            start=round(start, 2),
-            end=round(end, 2),
-            video_url=f"/api/clips/{clip_id}.mp4",
-            words=words,
-        ))
+            clip_id = f"{job_id}_{i+1}"
+            out_path = OUTPUT_DIR / f"{clip_id}.mp4"
+
+            # Crop to 9:16 vertical MP4 with FFmpeg
+            cmd = [
+                "ffmpeg", "-y",
+                "-ss", str(start),
+                "-to", str(end),
+                "-i", str(raw_path),
+                "-vf", "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale=720:1280",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+                "-c:a", "aac", "-b:a", "128k",
+                str(out_path),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0 or not out_path.exists():
+                raise HTTPException(status_code=500, detail=f"FFmpeg failed: {proc.stderr[-300:]}")
+
+            # Transcribe word-level timestamps
+            segments, _ = model.transcribe(str(out_path), word_timestamps=True)
+            words = []
+            for seg in segments:
+                for w in (seg.words or []):
+                    words.append({
+                        "word": w.word.strip(),
+                        "start": round(w.start, 2),
+                        "end": round(w.end, 2),
+                    })
+
+            results.append({
+                "id": clip_id,
+                "title": f"{title[:28]} — Part {i+1}",
+                "start": round(start, 2),
+                "end": round(end, 2),
+                "video_url": f"/clips/{clip_id}.mp4",
+                "words": words,
+            })
+    finally:
+        if raw_path.exists():
+            raw_path.unlink(missing_ok=True)
 
     return results
-
-
-@app.get("/api/clips/{filename}")
-def get_clip(filename: str):
-    path = OUTPUT_DIR / filename
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="Clip not found")
-    return FileResponse(path, media_type="video/mp4")
+deo/mp4")
