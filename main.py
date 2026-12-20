@@ -64,12 +64,15 @@ def create_clips(req: ClipRequest):
     raw_path = TMP_DIR / f"{job_id}.mp4"
 
     ydl_opts = {
-        "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
+        "format": "best[height<=720]/best",
         "outtmpl": str(raw_path),
         "merge_output_format": "mp4",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
+        "extractor_args": {
+            "youtube": {"player_client": ["default", "web_safari", "tv"]}
+        },
     }
 
     cookie_file = get_cookie_file()
